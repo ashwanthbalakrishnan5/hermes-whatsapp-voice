@@ -115,6 +115,7 @@ async fn pair(phone: Option<String>) -> Result<()> {
     tokio::time::sleep(Duration::from_secs(5)).await;
     bot.shutdown().await;
     let _ = std::fs::remove_file(&qr_file);
+    let _ = std::fs::remove_file(Config::data_dir()?.join(LOGGED_OUT_FILE));
     println!("Linked. Start the sidecar with: hermes whatsapp-voice serve");
     Ok(())
 }
@@ -165,8 +166,23 @@ impl EventHandler for CallObserver {
     }
 }
 
+/// Written when WhatsApp logs this device out; `hermes whatsapp-voice serve` refuses to start while
+/// it exists, so a supervisor restarting the sidecar can't loop. A successful `pair` removes it.
+const LOGGED_OUT_FILE: &str = "logged-out";
+
+fn mark_logged_out() {
+    if let Ok(dir) = Config::data_dir()
+        && let Err(e) = std::fs::write(dir.join(LOGGED_OUT_FILE), "")
+    {
+        log::warn!("could not write the {LOGGED_OUT_FILE} marker: {e}");
+    }
+}
+
 async fn serve() -> Result<()> {
     let cfg = Config::from_env()?;
+    // Set once WhatsApp accepts the session. Work that costs a Hermes turn waits for it, so a
+    // sidecar that is about to exit (not linked, logged out) never spends tokens.
+    let connected = Arc::new(tokio::sync::Notify::new());
     let mut bot = Bot::builder()
         .with_backend(open_store().await?)
         .on_qr_code(|_, _| async {
@@ -174,9 +190,19 @@ async fn serve() -> Result<()> {
             // Exit 0 so service managers (Restart=on-failure) don't retry until someone re-pairs.
             std::process::exit(0);
         })
-        .on_connected(|_| async { log::info!("connected to WhatsApp") })
+        .on_connected({
+            let connected = connected.clone();
+            move |_| {
+                let connected = connected.clone();
+                async move {
+                    log::info!("connected to WhatsApp");
+                    connected.notify_one();
+                }
+            }
+        })
         .on_logged_out(|info| async move {
             log::error!("logged out of WhatsApp ({info:?}); run: hermes whatsapp-voice pair");
+            mark_logged_out();
             std::process::exit(0);
         })
         .build()
@@ -192,7 +218,13 @@ async fn serve() -> Result<()> {
     }
     tokio::spawn({
         let bridge = bridge.clone();
-        async move { bridge.refresh_persona().await }
+        async move {
+            connected.notified().await;
+            // A recent briefing from an earlier run is reused, so restarts don't cost a Hermes turn.
+            if !bridge.load_cached_persona() {
+                bridge.refresh_persona().await;
+            }
+        }
     });
 
     let res = tokio::select! {
