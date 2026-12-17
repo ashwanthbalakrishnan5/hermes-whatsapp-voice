@@ -23,6 +23,8 @@ from .sidecar_client import (
 )
 
 PLUGIN_DIR = Path(__file__).resolve().parent
+# Written by the sidecar on a WhatsApp logout, removed by a successful pair (sidecar/src/main.rs).
+LOGGED_OUT_FILE = "logged-out"
 
 
 def _build_from_source(dest: Path) -> None:
@@ -83,6 +85,14 @@ def _pair(ctx, phone: str | None) -> None:
 
 
 def _serve(ctx) -> None:
+    # The sidecar leaves this marker when WhatsApp logs the device out. Starting again would only
+    # exit again, and a supervisor would loop on it; only `pair` (which removes it) can fix this.
+    if (data_dir() / LOGGED_OUT_FILE).exists():
+        print(
+            "WhatsApp logged this device out; not starting the sidecar. Re-link with: hermes whatsapp-voice pair",
+            file=sys.stderr,
+        )
+        raise SystemExit(0)
     exe = _require_ready(ctx)
     env = {**os.environ, **sidecar_env(ctx)}
     s = settings(ctx)

@@ -107,6 +107,18 @@ def test_bad_token_is_reported(plugin):
         sidecar.close()
 
 
+def test_serve_refuses_to_start_after_whatsapp_logout(plugin, monkeypatch, capsys):
+    (plugin.sidecar_client.data_dir() / plugin.cli.LOGGED_OUT_FILE).write_text("")
+    started = []
+    monkeypatch.setattr(plugin.cli.os, "execve", lambda *a: started.append(a))
+    monkeypatch.setattr(plugin.cli, "_require_ready", lambda _ctx: started.append("ready"))
+    with pytest.raises(SystemExit) as exc:
+        plugin.cli._serve(FakeCtx(owner_number="+155****4567"))
+    assert exc.value.code == 0
+    assert started == []
+    assert "hermes whatsapp-voice pair" in capsys.readouterr().err
+
+
 def test_sidecar_env(plugin):
     ctx = FakeCtx(owner_number="+1 555 123 4567", answer_inbound=False, max_call_minutes=5)
     env = plugin.sidecar_client.sidecar_env(ctx)

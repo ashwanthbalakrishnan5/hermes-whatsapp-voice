@@ -641,6 +641,19 @@ impl Bridge {
             .await;
     }
 
+    /// Uses the briefing an earlier run saved if it is recent enough; false if there is none.
+    pub fn load_cached_persona(&self) -> bool {
+        let Some(raw) = persona_cache_path().and_then(|p| std::fs::read_to_string(p).ok()) else {
+            return false;
+        };
+        let Some(text) = parse_persona_cache(&raw, now()) else {
+            return false;
+        };
+        log::info!("persona briefing loaded from cache ({} chars)", text.len());
+        *self.persona.lock().unwrap() = text;
+        true
+    }
+
     /// Asks Hermes for a short briefing so the voice model shares its name, persona and memory.
     /// Fetched ahead of time so answering a call never waits on it.
     pub async fn refresh_persona(&self) {
@@ -664,11 +677,10 @@ impl Bridge {
             .await
         {
             Ok(text) if !text.trim().is_empty() => {
-                log::info!(
-                    "persona briefing from Hermes loaded ({} chars)",
-                    text.trim().len()
-                );
-                *self.persona.lock().unwrap() = text.trim().to_string()
+                let text = text.trim().to_string();
+                log::info!("persona briefing from Hermes loaded ({} chars)", text.len());
+                save_persona_cache(&text);
+                *self.persona.lock().unwrap() = text
             }
             Ok(_) => {}
             Err(e) => log::warn!("could not fetch persona briefing from Hermes: {e:#}"),
@@ -1232,6 +1244,33 @@ fn truncate(s: &str, max: usize) -> String {
     out
 }
 
+/// How long a saved persona briefing is reused across restarts. Each call still refreshes it.
+const PERSONA_MAX_AGE_SECS: u64 = 24 * 60 * 60;
+
+fn persona_cache_path() -> Option<std::path::PathBuf> {
+    Config::data_dir().ok().map(|d| d.join("persona.json"))
+}
+
+/// The briefing in a saved cache file, if it is well-formed, non-empty and not too old.
+fn parse_persona_cache(raw: &str, now: u64) -> Option<String> {
+    let v: Value = serde_json::from_str(raw).ok()?;
+    let fetched_at = v["fetched_at"].as_u64()?;
+    let text = v["text"].as_str()?.trim();
+    (!text.is_empty() && now.saturating_sub(fetched_at) <= PERSONA_MAX_AGE_SECS)
+        .then(|| text.to_string())
+}
+
+fn save_persona_cache(text: &str) {
+    let Some(path) = persona_cache_path() else {
+        return;
+    };
+    let body = json!({ "fetched_at": now(), "text": text }).to_string();
+    let tmp = path.with_extension("json.tmp");
+    if let Err(e) = std::fs::write(&tmp, body).and_then(|_| std::fs::rename(&tmp, &path)) {
+        log::warn!("could not save the persona briefing: {e}");
+    }
+}
+
 async fn terminate(handle: &CallHandle) {
     match handle.terminate().await {
         CallTermination::LocalOnly(e) => log::warn!("hangup not confirmed by peer: {e}"),
@@ -1248,6 +1287,23 @@ mod sim;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn persona_cache_is_reused_only_while_fresh() {
+        let raw = json!({ "fetched_at": 1_000, "text": "  You are Ada.  " }).to_string();
+        assert_eq!(
+            parse_persona_cache(&raw, 1_000 + 60).as_deref(),
+            Some("You are Ada.")
+        );
+        assert_eq!(
+            parse_persona_cache(&raw, 1_000 + PERSONA_MAX_AGE_SECS + 1),
+            None
+        );
+        let empty = json!({ "fetched_at": 1_000, "text": " " }).to_string();
+        assert_eq!(parse_persona_cache(&empty, 1_000), None);
+        assert_eq!(parse_persona_cache("not json", 1_000), None);
+        assert_eq!(parse_persona_cache("{\"text\": \"x\"}", 1_000), None);
+    }
 
     #[test]
     fn transcript_fragments_merge_by_speaker() {
